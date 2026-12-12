@@ -1,0 +1,515 @@
+---
+title: "How Vehicle Body Type and Model Year Relate to Pedestrian and Cyclist Injury Severity in NYC"
+author: "Omar Melendez"
+format:
+  html:
+    toc: true
+    code-fold: true
+---
+
+```{r}
+#| label: setup
+#| message: false
+library(httr2)
+library(tidyverse)
+library(fs)
+library(gt)
+library(broom)
+
+DATA_DIR <- fs::path("data", "collisions")
+fs::dir_create(DATA_DIR, recurse = TRUE)
+```
+
+## Introduction
+
+More than a decade into New York City's Vision Zero initiative, over 100 pedestrians still die in traffic collisions each year (NYC DOT, 2026). While street design and speed limits shape whether a crash happens, what actually hits a person often determines whether they walk away or suffer a life-altering injury. Our team, Colidoscope, asked a central question: "Who gets hurt? Injury severity in NYC pedestrian and bicycle collisions." We split the anatomy of a crash into six facets, and my specific question (SQ3) examines the vehicle characteristics facet, specifically how the striking vehicle's body type and model year relate to injury severity for pedestrians and cyclists.
+
+Using NYPD Motor Vehicle Collision records from 2019 through 2025, I linked 103,897 single-vehicle pedestrian and cyclist victims to the exact vehicle that struck them and modeled severe injury outcomes (killed or seriously injured). Four main findings stand out:
+
+* Larger vehicles carry the highest risk: Holding other factors constant, trucks and vans carry about 2.7 times the odds of a severe injury compared to a sedan, followed by buses and pickups.
+* SUVs look no worse than sedans: Surprisingly, SUVs show virtually identical severe-injury rates to standard sedans in NYC traffic, diverging from earlier light-truck research (Roudsari et al., 2004).
+* Model year has no measurable effect: Newer vehicles do not show lower severe-injury rates than older models once a collision occurs.
+* Large-vehicle severity has declined over time: Severe-injury rates in large-vehicle pedestrian crashes dropped steadily from 16.3% pre-COVID to 11.8% in the congestion-pricing period.
+
+The sections below walk through the data cleaning and quality checks, exploratory patterns across vehicle classes and time periods, the logistic regression model, a discussion of what these patterns mean for street safety, and key limitations.
+
+## Data and Data Quality
+
+This analysis uses NYPD Motor Vehicle Collision records from NYC Open Data covering 2019 through 2025, combining the Persons table (who was involved and how severely they were hurt) and the Vehicles table (vehicle body type and model year).
+
+Before joining the tables, the raw vehicle descriptions needed cleaning. The `VEHICLE_TYPE` field had about 2,450 different text entries, abbreviations, and misspellings, ranging from "4 dr sedan" and "station wagon/sport utility vehicle" to "box truck" and "tractor truck diesel." I grouped those entries into 11 standard classes, including "Unknown" and "Other" (alongside classes such as Sedans, SUVs, Pickups, Trucks/Vans, and Buses). About 179,000 of the 1.6 million vehicle records (roughly 11%) fell into "Unknown," and both "Unknown" and "Other" were left out of the severity analysis. Model years outside 1980–2026 were set to missing (`NA`) so invalid years stayed out of the model-year comparison without dropping the rest of the row.
+
+Linking victims to the vehicle that hit them required a filtering rule. Because the Persons and Vehicles tables do not share a reliable ID matching a specific victim to a specific vehicle in multi-vehicle crashes, it is not possible to tell which vehicle caused the injury when more than one motor vehicle was involved. To avoid guessing, I restricted the sample to victims struck by a single identifiable motor vehicle. For cyclists, I set aside their own bicycle record first so that a standard car-versus-bike crash still counted as a single-vehicle impact. This rule kept 103,897 of the 112,072 pedestrians and cyclists recorded in crashes, or about 93% of all victims in the dataset.
+
+Finally, I ran two data quality checks. First, I compared the severe-injury rate of the roughly 8,175 dropped victims (13.1%) against the 103,897 kept victims (8.1%). Because the excluded victims suffered more severe injuries, the severity rates in this report are likely conservative, though the comparison across vehicle types should still hold. Second, I checked my yearly pedestrian and cyclist death counts against NYC DOT Vision Zero totals. My counts follow the same yearly trend but run about 2% to 8% higher (for example, 124 versus 122 in 2024, and 119 versus 111 in 2025), likely because DOT excludes certain crash types under its reporting rules (NYC DOT, 2026). Note also that the 2025 cyclist death count in this extract (10 deaths) looks unusually low and may still be updating in the NYPD feed.
+
+## Data Acquisition
+
+```{r}
+#| label: download-function
+#| message: false
+# Team's shared download function: cached, paginated NYC Open Data pulls
+load_nyc_collisions <- function(dataset_id, name,
+                                start = "2019-01-01", end = "2026-01-01",
+                                select_cols = NULL, page_size = 50000) {
+
+  csv_file <- fs::path(DATA_DIR, paste0(name, ".csv"))
+
+  if (!fs::file_exists(csv_file)) {
+    base_url <- paste0("https://data.cityofnewyork.us/resource/", dataset_id, ".csv")
+    where_clause <- sprintf(
+      "crash_date >= '%sT00:00:00' AND crash_date < '%sT00:00:00'", start, end
+    )
+
+    pages  <- list()
+    offset <- 0
+
+    repeat {
+      req <- request(base_url) |>
+        req_url_query(`$where` = where_clause, `$order` = ":id",
+                      `$limit` = page_size, `$offset` = offset)
+
+      if (!is.null(select_cols)) {
+        req <- req |> req_url_query(`$select` = paste(select_cols, collapse = ","))
+      }
+
+      page <- req |>
+        req_timeout(180) |>
+        req_retry(max_tries = 3) |>
+        req_perform() |>
+        resp_body_string() |>
+        I() |>
+        read_csv(col_types = cols(.default = col_character()))
+
+      pages[[length(pages) + 1]] <- page
+      message(sprintf("%s: downloaded %s rows", name,
+                      format(offset + nrow(page), big.mark = ",")))
+
+      if (nrow(page) < page_size) break
+      offset <- offset + page_size
+      Sys.sleep(0.5)
+    }
+
+    bind_rows(pages) |> write_csv(csv_file)
+  }
+
+  read_csv(csv_file, show_col_types = FALSE)
+}
+```
+
+```{r}
+#| label: download-data
+#| message: true
+# Download only the columns SQ3 needs (smaller files, faster)
+# Only download the columns SQ3 needs: smaller files, faster downloads.
+
+vehicles <- load_nyc_collisions(
+  dataset_id  = "bm4k-52h4",
+  name        = "vehicles_sq3",
+  select_cols = c("collision_id", "crash_date", "vehicle_id",
+                  "vehicle_type","vehicle_year")
+)
+
+persons <- load_nyc_collisions(
+  dataset_id  = "f55k-p6yu",
+  name        = "persons_sq3",
+  select_cols = c("collision_id", "crash_date", "person_type",
+                  "person_injury", "vehicle_id", "bodily_injury",
+                  "complaint", "person_age")
+)
+```
+
+## Cleaning Vehicle Types
+
+```{r}
+#| label: recode-vehicles
+# Collapse ~2,450 raw vehicle_type spellings into 11 classes.
+# case_when() uses the first matching rule, so specific patterns (e-bike) come before general ones (bike).
+
+vehicles <- vehicles |>
+  mutate(
+    vt = str_to_lower(vehicle_type),            # lowercase once, simpler patterns
+    vehicle_class = case_when(
+      is.na(vt)                                          ~ "Unknown",
+      str_detect(vt, "e-bike|e-scooter|moped|motor|scooter") ~ "Motorized 2-wheeler",
+      str_detect(vt, "bike|bicycle")                                ~ "Bicycle",
+      str_detect(vt, "sedan|convertible|door|coupe")     ~ "Sedan",
+      str_detect(vt, "sport utility|suv|subn|wagon")     ~ "SUV",
+      str_detect(vt, "pick|^pk")                         ~ "Pickup truck",
+      str_detect(vt, "taxi|limo|livery")             ~ "Taxi/livery",
+      str_detect(vt, "bus")                                ~ "Bus",
+      str_detect(vt, "truck|van|dump|flat|garbage|refuse|tractor|tanker|tow|mixer|carry|chassis") ~ "Truck/van",
+      str_detect(vt, "ambul|fire")                       ~ "Emergency",
+      TRUE                                               ~ "Other"
+    ),
+    # Model years outside 1980-2026 are data-entry errors (999, 2099, 3010...)
+    vehicle_year = as.numeric(vehicle_year),
+    vehicle_year = if_else(between(vehicle_year, 1980, 2026), vehicle_year, NA)
+  )
+
+# Check the recode: "Other" should be a small share
+count(vehicles, vehicle_class, sort = TRUE) |>
+  gt() |>
+  tab_header(title = "Vehicle Records by Recoded Class") |>
+  cols_label(vehicle_class = "Vehicle Class", n = "Vehicle Records") |>
+  fmt_number(n, decimals = 0)
+```
+
+## Linking Victims to the Striking Vehicle
+
+```{r}
+#| label: build-victims
+# Person and Vehicle tables use different ID systems for vehicle_id, so we
+# can't match a cyclist to their own bike by ID. Instead: for cyclists, the
+# first bike/e-bike in the crash is treated as their own vehicle. The striking
+# vehicle is whatever remains; we keep victims hit by exactly ONE vehicle.
+
+serious_complaints <- c("Fracture - Distorted - Dislocation", "Fracture - Dislocation",
+                        "Internal", "Severe Bleeding", "Concussion",
+                        "Severe Lacerations", "Crush Injuries", "Amputation",
+                        "Moderate Burn", "Severe Burn", "Paralysis")
+
+two_wheel <- c("Bicycle", "Motorized 2-wheeler")
+
+victims <- persons |>
+  filter(person_type %in% c("Pedestrian", "Bicyclist")) |>
+  mutate(
+    victim_id  = row_number(),
+    severe     = person_injury == "Killed" | complaint %in% serious_complaints,
+    crash_date = as.Date(crash_date),
+    period = case_when(
+      crash_date <  as.Date("2020-03-01") ~ "Pre-COVID",
+      crash_date <  as.Date("2022-01-01") ~ "COVID",
+      crash_date <  as.Date("2025-01-01") ~ "Post-COVID",
+      TRUE                                ~ "Congestion pricing"
+    )
+  ) |>
+  select(victim_id, collision_id, person_type, severe, period, person_age)
+
+striking <- victims |>
+  inner_join(vehicles |> select(collision_id, vehicle_class, vehicle_year),
+             by = "collision_id", relationship = "many-to-many") |>
+  group_by(victim_id) |>
+  mutate(own_bike = person_type == "Bicyclist" &
+                    vehicle_class %in% two_wheel &
+                    cumsum(vehicle_class %in% two_wheel) == 1) |>   # first bike only
+  filter(!own_bike) |>                 # drop the cyclist's own bike
+  filter(n() == 1) |>                  # exactly one striking vehicle
+  ungroup()
+
+tibble(step    = c("All pedestrian and cyclist victims", "Linked to exactly one striking vehicle"),
+       victims = c(nrow(victims), nrow(striking))) |>
+  gt() |>
+  tab_header(title = "Victims Kept by the Single-Vehicle Rule") |>
+  cols_label(step = "Step", victims = "Victims") |>
+  fmt_number(victims, decimals = 0)
+```
+
+## Severity by Vehicle Class
+
+```{r}
+#| label: severity-summary
+
+severity_by_class <- striking |>
+  filter(!vehicle_class %in% c("Unknown", "Other")) |>
+  group_by(vehicle_class, person_type) |>
+  summarize(
+    n_victims  = n(),
+    pct_severe = mean(severe),
+    .groups = "drop"
+  ) |>
+  filter(n_victims >= 50)
+
+severity_by_class |>
+  arrange(desc(pct_severe)) |>
+  gt() |>
+  tab_header(title = "Share of Victims Killed or Seriously Injured, by Striking Vehicle") |>
+  cols_label(vehicle_class = "Vehicle Class", person_type = "Victim",
+             n_victims = "Victims", pct_severe = "Share Severe") |>
+  fmt_number(n_victims, decimals = 0) |>
+  fmt_percent(pct_severe, decimals = 1)
+```
+
+## Severity by Vehicle Class Chart
+
+```{r}
+#| label: severity-plot
+#| fig-width: 10
+#| fig-height: 6
+
+sq3_plot <- severity_by_class |>
+  mutate(vehicle_class = fct_reorder(vehicle_class, pct_severe)) |>  # sort bars
+  ggplot(aes(x = pct_severe, y = vehicle_class, fill = person_type)) +
+  geom_col(position = "dodge") +
+  scale_x_continuous(labels = scales::label_percent()) +
+  scale_fill_manual(values = c("Bicyclist" = "#1b9e77", "Pedestrian" = "#d95f02")) +
+  labs(
+    title    = "Larger Commercial and Work Vehicles Lead in Pedestrian Crash Severity",
+    subtitle = "Share of struck pedestrians and cyclists killed or seriously injured, NYC 2019-2025",
+    x        = "Share of victims killed or seriously injured",
+    y        = NULL,
+    fill     = "Victim",
+    caption  = "Source: NYPD Motor Vehicle Collisions (NYC Open Data). Victims struck by a single identifiable vehicle."
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position   = "plot",     # align title/caption with the full image
+        plot.caption.position = "plot",
+        legend.position       = "top",      # frees up width for the bars and title
+        legend.justification  = "left")
+
+sq3_plot
+
+# Save the chart for the team slides
+ggsave("sq3_vehicle_severity.png", sq3_plot, width = 10, height = 6, dpi = 300)
+```
+
+## Does Model Year Matter?
+
+```{r}
+#| label: model-year
+# Compare cars only (sedans + SUVs) so body size doesn't muddy the model-year effect.
+
+model_year_tbl <- striking |>
+  filter(person_type == "Pedestrian",
+         vehicle_class %in% c("Sedan", "SUV"),
+         !is.na(vehicle_year)) |>
+  mutate(year_group = case_when(
+    vehicle_year < 2010 ~ "Before 2010",
+    vehicle_year < 2015 ~ "2010-2014",
+    vehicle_year < 2020 ~ "2015-2019",
+    TRUE                ~ "2020 or newer"
+  )) |>
+  mutate(year_group = factor(year_group, levels = c("Before 2010", "2010-2014",
+                                                    "2015-2019", "2020 or newer"))) |>
+  group_by(year_group) |>
+  summarize(n_victims  = n(),
+            pct_severe = mean(severe))
+
+model_year_tbl |>
+  gt() |>
+  tab_header(title = "Pedestrian Severity by Model Year (Sedans and SUVs Only)") |>
+  cols_label(year_group = "Model Year", n_victims = "Victims",
+             pct_severe = "Share Severe") |>
+  fmt_number(n_victims, decimals = 0) |>
+  fmt_percent(pct_severe, decimals = 1)
+```
+
+## Has It Changed Since COVID?
+
+```{r}
+#| label: periods
+
+period_order <- c("Pre-COVID", "COVID", "Post-COVID", "Congestion pricing")
+
+period_tbl <- striking |>
+  filter(person_type == "Pedestrian",
+         vehicle_class %in% c("Sedan", "SUV", "Taxi/livery",
+                              "Truck/van", "Bus", "Pickup truck")) |>
+  mutate(
+    size_group = if_else(vehicle_class %in% c("Truck/van","Bus","Pickup truck"),
+                         "Large vehicle", "Car"),
+    period = factor(period, levels = period_order)              # keeps periods in time order
+  ) |>
+  group_by(period, size_group) |>
+  summarize(n_victims  = n(),
+            pct_severe = mean(severe),
+            .groups = "drop")
+
+# Share of pedestrian crashes involving a large vehicle, by period
+large_share <- period_tbl |>
+  group_by(period) |>
+  summarize(pct_large = sum(n_victims[size_group == "Large vehicle"]) / sum(n_victims))
+
+period_tbl |>
+  pivot_wider(names_from = size_group, values_from = c(n_victims, pct_severe)) |>
+  left_join(large_share, by = "period") |>
+  gt() |>
+  tab_header(title = "Pedestrian Severity by Period: Large Vehicles vs. Cars") |>
+  cols_label(period = "Period",
+             `n_victims_Large vehicle` = "Large-Vehicle Victims",
+             n_victims_Car = "Car Victims",
+             `pct_severe_Large vehicle` = "Large Vehicle: Share Severe",
+             pct_severe_Car = "Car: Share Severe",
+             pct_large = "Large-Vehicle Share of Crashes") |>
+  fmt_number(starts_with("n_victims"), decimals = 0) |>
+  fmt_percent(c(starts_with("pct_severe"), pct_large), decimals = 1)
+```
+
+### Exploratory Data Analysis
+
+Before fitting the regression model, I examined raw severe-injury rates across the 103,897 single-vehicle victims. The bar chart above shows the share of pedestrians and cyclists killed or seriously injured by striking vehicle type. Larger and two-wheeled vehicles stood out sharply from standard passenger cars: 18.6% of pedestrians struck by trucks and vans were killed or seriously injured, followed by buses at 12.9%, motorized two-wheelers at 12.2%, and pickups at 11.6%, compared to 7.9% for sedans and 8.1% for SUVs. Cyclists showed a similar pattern at lower overall rates, with buses (12.6%) and trucks/vans (12.5%) roughly tied at the top. The near-identical severe-injury rates for SUVs and sedans were unexpected given prior light-truck research, a finding I examine further in the Discussion section.
+
+Vehicle model year showed almost no relationship with severe outcomes. To keep vehicle size from mixing into the model-year comparison, I restricted this check to sedans and SUVs only rather than combining passenger cars with heavy trucks. Within that group, 8.2% of pedestrians struck by vehicles built before 2010 suffered severe injuries, compared to 7.8% for 2020 and newer models. That tiny 0.4 percentage-point gap indicates that newer model years have not meaningfully lowered severe injury rates for people struck in NYC traffic, a result the logistic regression later confirms since none of the model-year groups were statistically significant.
+
+Looking across the four time periods for pedestrians, severe-injury rates for large vehicles (trucks, vans, buses, and pickups) dropped steadily from 16.3% pre-COVID to 14.9% during COVID, 13.9% post-COVID, and 11.8% in the congestion-pricing period, even as their share of single-vehicle pedestrian crashes rose from 7.5% to 9.9%. Passenger cars (sedans, SUVs, and taxis) stayed roughly flat around 8% across the same periods (8.6% pre-COVID to 7.6% in the congestion-pricing period). Because these are unadjusted period averages, they reflect an association over time rather than proof of policy impact.
+
+## Modeling Severity
+
+```{r}
+#| label: model-data
+
+model_data <- striking |>
+  filter(!vehicle_class %in% c("Unknown", "Other", "Bicycle"),     # classes to drop
+         !is.na(vehicle_year)) |>                       # drop missing model years
+  mutate(
+    year_group = case_when(                    # copy from your model-year chunk
+      vehicle_year < 2010 ~ "Before 2010",
+      vehicle_year < 2015 ~ "2010-2014",
+      vehicle_year < 2020 ~ "2015-2019",
+      TRUE               ~ "2020 or newer"
+    ),
+    period = factor(period, levels = period_order),     # your period order
+    vehicle_class = relevel(factor(vehicle_class), ref = "Sedan")   # baseline class
+  )
+
+count(model_data, vehicle_class) |>
+  gt() |>
+  tab_header(title = "Victims in the Model Sample, by Vehicle Class") |>
+  cols_label(vehicle_class = "Vehicle Class", n = "Victims") |>
+  fmt_number(n, decimals = 0)
+```
+
+```{r}
+#| label: model-fit
+#| output: false
+
+sev_model <- glm(severe ~ vehicle_class + year_group + period + person_type,
+                 data = model_data, family = binomial)
+
+summary(sev_model)
+```
+
+
+```{r}
+#| label: model-odds
+
+or_table <- tidy(sev_model, exponentiate = TRUE, conf.int = TRUE) |>
+  filter(term != "(Intercept)")
+
+or_table |>
+  mutate(term = term |>
+           str_replace("^vehicle_class", "Vehicle: ") |>
+           str_replace("^year_group", "Model year: ") |>
+           str_replace("^period", "Period: ") |>
+           str_replace("^person_type", "Victim: "),
+         p.value = scales::pvalue(p.value)) |>
+  select(term, estimate, conf.low, conf.high, p.value) |>
+  gt() |>
+  tab_header(title = "Logistic Regression: Odds Ratios for Severe Injury",
+             subtitle = "Baseline: sedans, 2010-2014 models, pre-COVID, cyclists") |>
+  cols_label(term = "Term", estimate = "Odds Ratio", conf.low = "95% CI Low",
+             conf.high = "95% CI High", p.value = "p-value") |>
+  fmt_number(c(estimate, conf.low, conf.high), decimals = 2)
+```
+
+
+```{r}
+#| label: model-or-plot
+#| fig-width: 10
+#| fig-height: 6
+
+or_table |>
+  mutate(
+    term = term |>
+      str_replace("^vehicle_class", "Vehicle: ") |>
+      str_replace("^year_group", "Model year: ") |>
+      str_replace("^period", "Period: ") |>
+      str_replace("^person_type", "Victim: "),
+    term = fct_reorder(term, estimate)
+  ) |>
+  ggplot(aes(x = estimate, y = term)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0.2, orientation = "y") +
+  geom_point(size = 2.5) +
+  scale_x_log10(breaks = c(0.75, 1, 1.5, 2, 3)) +
+  labs(
+    title    = "Trucks and Vans Carry the Highest Odds of Severe Injury",
+    subtitle = "Odds ratios from logistic regression (vs. sedans, 2010–2014 models, pre-COVID, cyclists)",
+    x        = "Odds ratio (log scale; 1 = no difference)",
+    y        = NULL,
+    caption  = "Source: NYPD Motor Vehicle Collisions (NYC Open Data). Bars show 95% confidence intervals."
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### Model Results
+
+To test whether vehicle body type and model year still matter after accounting for other crash factors, I ran a logistic regression predicting whether a victim suffered a severe injury (killed or seriously injured, yes or no). The model was fit on 76,404 pedestrian and cyclist victims struck by an identifiable vehicle class with a valid model year, and includes vehicle class, model-year group, time period, and victim type (pedestrian or cyclist). All effects are measured relative to a baseline group of cyclists struck by 2010–2014 sedans during the pre-COVID period.
+
+Holding other factors constant, larger vehicles and motorized two-wheelers carry substantially higher odds of a severe injury than a standard sedan. Trucks and vans show the largest effect at about 2.7 times the odds of a sedan, followed by buses at about 2.0 times, motorized two-wheelers at about 1.7 times, and pickups at about 1.6 times. Surprisingly, SUVs show no statistically significant difference from sedans (about 1.06 times the odds), a pattern I examine further in the Discussion section. Taxis and emergency vehicles also show no significant difference, with emergency vehicles carrying a very wide confidence interval due to their small sample size in the dataset.
+
+In contrast, vehicle model year showed no statistically significant effect once body type and the other factors were included. None of the model-year groups differed meaningfully from 2010–2014 vehicles, indicating that newer vehicles were neither safer nor more dangerous for the people they struck. Time period did show modest associations: compared to the pre-COVID baseline, crashes in the post-COVID period had about 0.90 times the odds of a severe injury, and crashes in the congestion-pricing period were even less likely to be severe at about 0.85 times the odds, while the COVID period (2020–2021) did not differ significantly. Finally, victim type remained a clear factor, with pedestrians facing about 1.46 times the odds of a severe injury compared to cyclists.
+
+In the accompanying chart, each dot represents an estimated odds ratio and the horizontal bars show the 95% confidence intervals. The vertical dashed line at 1 marks no difference from the baseline group, meaning any interval bar that crosses that line is not statistically significant.
+
+## Discussion
+
+These results partly line up with earlier vehicle-injury studies and partly diverge from them. Consistent with Roudsari et al. (2004), which compared light trucks against passenger cars, pickups carry noticeably higher severe-injury risks than sedans. The combined truck/van class and buses show even larger risks, extending that pattern beyond the light-truck categories Roudsari examined. Unlike those earlier findings, however, SUVs in this dataset look virtually identical to sedans in both the raw rates (8.1% vs. 7.9%) and the regression (an odds ratio near 1.06). One likely reason is NYC's 25 mph citywide speed limit. In dense city traffic where impact speeds stay relatively low, travel speed may matter more than the front-end shape difference between a crossover SUV and a sedan.
+
+For trucks and vans, which carry about 2.7 times the severe-injury odds of a sedan, physical design offers a plausible explanation. Heavier vehicle mass transfers more force on impact, while higher front hoods strike pedestrians in the chest or head rather than the legs. Larger blind spots around commercial cabs also make it harder for drivers to spot cyclists or pedestrians before a turn. Because crash biomechanics are not recorded in the NYPD tables, these remain reasonable explanations rather than proven causes in this dataset.
+
+Vehicle model year showed no clear safety benefit for people outside the vehicle. Even though newer models increasingly include automatic emergency braking and pedestrian detection, those features did not translate into lower severe-injury rates once a crash occurred. Because this dataset only captures collisions that happened, it cannot measure crashes that safety tech prevented altogether, and newer vehicles have also grown larger and taller over the same period, potentially offsetting gains from collision-avoidance sensors.
+
+A skeptic could raise three fair objections to these findings. First, trucks operate on different corridors and at different hours than passenger cars, and neither street type nor impact speed is in the model. That is a real limitation, though a 2.7-times gap in odds is large enough that street mix alone is unlikely to explain all of it. Second, police officers classify injuries at the scene without medical records, which introduces noise into the serious-injury label. Even so, my fatal counts track NYC DOT Vision Zero totals closely, supporting the reliability of the severe-outcome patterns. Third, restricting the data to single-vehicle impacts drops victims who could not be linked to exactly one vehicle, a group that tended to be more severely injured (13.1% severe vs. 8.1% kept). That makes my overall severity rates conservative, though it is less likely to distort the relative comparison across vehicle classes.
+
+For NYC DOT and commercial fleet operators, these findings point toward street and vehicle design rather than relying solely on newer consumer safety tech. Policies like mandatory truck side guards, high-visibility direct-vision cabs, and smarter freight routing on busy pedestrian streets directly target the vehicle classes driving the highest injury risk.
+
+## Limitations
+
+Alongside the street-mix, police injury-coding, and single-vehicle filtering limits noted in the Discussion, five additional limitations apply to this analysis:
+
+* No exposure data: The NYPD tables record crashes that occurred, not total miles driven or trips taken by each vehicle class. Because exposure is missing, these findings show which vehicles are associated with more severe injuries once a collision happens, not which vehicles crash most often per mile.
+* Excluded unknown vehicles: Roughly 11% of vehicle records had an "Unknown" body type and were left out of the severity comparison. If those unrecorded vehicles are concentrated in specific crash types (such as hit-and-runs), excluding them could shift the estimated odds ratios.
+* Unmodeled crash factors: The regression does not control for impact speed, time of day and lighting (examined in SQ6), street design (examined in SQ5), or victim age (examined in SQ4).
+* Provisional 2025 records: The 2025 extract may still be updating in the NYC Open Data feed, particularly for cyclist fatalities (only 10 deaths appear in the 2025 slice), so late-year totals should be treated as preliminary.
+* Small emergency-vehicle sample: Emergency vehicles appear relatively rarely in single-vehicle pedestrian and cyclist collisions, leaving too small a sample to draw firm conclusions from their wide confidence interval.
+
+## Conclusion
+
+In NYC pedestrian and cyclist collisions from 2019 through 2025, striking vehicle body type strongly shapes injury severity, while vehicle model year does not. Holding other factors constant, trucks and vans carry roughly 2.7 times the odds of a severe injury compared to a sedan, whereas newer model years show no measurable safety advantage once a crash occurs, even though large-vehicle crashes have become steadily less severe for pedestrians across recent time periods. Improving safety for people walking and biking in New York City will require targeting large-vehicle design and street operations, such as side guards, direct-vision cabs, and freight routing, rather than waiting for newer passenger car fleets alone to solve the problem. Taken together, SQ3's answer to "who gets hurt" is that what hits a person matters, and the striking vehicle's size class is one of the clearest markers of a severe outcome.
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+I used Claude as a coding assistant and draft reviewer while putting this report together. On the technical side, I chose the focus for SQ3, while Claude suggested the vehicle re-coding rules, two extra data checks, and the logistic regression setup, which I reviewed and decided to use. Claude also helped me write the regression code, build the odds ratio and severity charts, clean up labels, fix errors, and remove a duplicate code chunk. Aside from the shared group download function, two data-check chunks, and the gt table formatting that Claude inserted directly, I typed and ran the R code myself. To double-check my work, Claude reproduced the data checks to confirm my numbers and pulled the NYC DOT fatality figures so I could verify that my results lined up with official totals. For the report itself, I wrote all of the prose. I used Claude to check my drafts for accuracy, catch minor wording issues (like removing causal language, clarifying the truck and van category, and fixing four details in the introduction), format the references, rename headings, and place the final text into my QMD file.
+
+:::
+
+## References
+
+* NYC Department of Transportation (NYC DOT). (2026). Vision Zero press release on 2025 traffic deaths. City of New York. https://www.nyc.gov/html/dot/html/pr2026/traffic-deaths-reach-all-time-low.shtml
+* NYC Open Data. Motor Vehicle Collisions – Person (Dataset ID: `f55k-p6yu`) and Motor Vehicle Collisions – Vehicles (Dataset ID: `bm4k-52h4`). New York City Police Department (NYPD).
+* Roudsari, B. S., Mock, C. N., Kaufman, R., Grossman, D., Henary, B. Y., & Crandall, J. (2004). Pedestrian crashes: higher injury severity and mortality rate for light truck vehicles compared with passenger vehicles. *Injury Prevention, 10*(3), 154–158.
+
+## Appendix: Data Checks
+
+```{r}
+#| label: check-excluded
+
+excluded <- victims |> anti_join(striking, by = "victim_id")
+
+tibble(
+  group      = c("Linked to one vehicle", "Excluded"),
+  n_victims  = c(nrow(striking), nrow(excluded)),
+  pct_severe = c(mean(striking$severe, na.rm = TRUE),
+                 mean(excluded$severe, na.rm = TRUE))
+) |>
+  gt() |>
+  tab_header(title = "Data Check: Severity of Kept vs. Excluded Victims") |>
+  cols_label(group = "Group", n_victims = "Victims", pct_severe = "Share Severe") |>
+  fmt_number(n_victims, decimals = 0) |>
+  fmt_percent(pct_severe, decimals = 1)
+```
+
+```{r}
+#| label: check-deaths
+
+persons |>
+  filter(person_type %in% c("Pedestrian", "Bicyclist"),
+         person_injury == "Killed") |>
+  count(year = year(as.Date(crash_date)), person_type) |>
+  pivot_wider(names_from = person_type, values_from = n) |>
+  gt() |>
+  tab_header(title = "Data Check: Pedestrian and Cyclist Deaths by Year (NYPD Data)",
+             subtitle = "Compared against NYC DOT Vision Zero totals in the text") |>
+  cols_label(year = "Year")
+```
